@@ -1,0 +1,464 @@
+"""
+Virtual Desktop Time Tracker
+Tracks time spent on each Windows 11 virtual desktop
+"""
+
+import sys
+import ctypes
+import ctypes.wintypes
+import time
+import threading
+from colorsys import hls_to_rgb
+from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, 
+                              QHBoxLayout, QSystemTrayIcon, QMenu)
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QPoint
+from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath, QFontDatabase, QIcon, QPixmap, QAction
+import win32gui
+import win32con
+import win32api
+
+# ─── Windows Virtual Desktop Detection ───────────────────────────────────────
+
+# COM interfaces for Virtual Desktop API (Windows 10/11)
+import comtypes
+import comtypes.client
+
+# GUIDs for Virtual Desktop interfaces
+CLSID_VirtualDesktopManager = comtypes.GUID("{AA509086-5CA9-4C25-8F95-589D3C07B48A}")
+IID_IVirtualDesktopManager = comtypes.GUID("{A5CD92FF-29BE-454C-8D04-D82879FB3F1B}")
+
+class IVirtualDesktopManager(comtypes.IUnknown):
+    _case_insensitive_ = True
+    _iid_ = IID_IVirtualDesktopManager
+    _methods_ = [
+        comtypes.COMMETHOD([], ctypes.HRESULT, 'IsWindowOnCurrentVirtualDesktop',
+                           (['in'], ctypes.wintypes.HWND, 'topLevelWindow'),
+                           (['out'], ctypes.POINTER(ctypes.c_int), 'onCurrentDesktop')),
+        comtypes.COMMETHOD([], ctypes.HRESULT, 'GetWindowDesktopId',
+                           (['in'], ctypes.wintypes.HWND, 'topLevelWindow'),
+                           (['out'], ctypes.POINTER(comtypes.GUID), 'desktopId')),
+        comtypes.COMMETHOD([], ctypes.HRESULT, 'MoveWindowToDesktop',
+                           (['in'], ctypes.wintypes.HWND, 'topLevelWindow'),
+                           (['in'], ctypes.POINTER(comtypes.GUID), 'desktopId')),
+    ]
+
+def get_virtual_desktop_manager():
+    try:
+        mgr = comtypes.CoCreateInstance(
+            CLSID_VirtualDesktopManager,
+            interface=IVirtualDesktopManager,
+            clsctx=comtypes.CLSCTX_ALL
+        )
+        return mgr
+    except Exception as e:
+        print(f"[DesktopTracker] COM init failed: {e}")
+        return None
+
+def _is_on_current_desktop(vd_manager, hwnd):
+    """Check if a window is on the current virtual desktop (fail-safe)."""
+    try:
+        result = vd_manager.IsWindowOnCurrentVirtualDesktop(hwnd)
+        return bool(result)
+    except:
+        return True  # fail-open: assume current desktop if API fails
+
+def _get_desktop_guid(vd_manager, hwnd):
+    """Get the desktop GUID for a window. Returns None on failure."""
+    try:
+        desktop_id = vd_manager.GetWindowDesktopId(hwnd)
+        guid_str = str(desktop_id)
+        if guid_str != "{00000000-0000-0000-0000-000000000000}":
+            return guid_str
+    except:
+        pass
+    return None
+
+def get_current_desktop_guid(vd_manager, exclude_hwnd=0):
+    """Returns the GUID string of the current virtual desktop.
+    
+    Tries the foreground window first; if that is our own overlay
+    (exclude_hwnd) or fails, enumerates other top-level windows.
+    """
+    # 1) Try foreground window (fastest path)
+    fg = win32gui.GetForegroundWindow()
+    if fg and fg != exclude_hwnd:
+        guid = _get_desktop_guid(vd_manager, fg)
+        if guid:
+            return guid
+
+    # 2) Enumerate visible top-level windows on the CURRENT desktop
+    found = [None]
+    def _enum_cb(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        if hwnd == exclude_hwnd:
+            return True
+        if not _is_on_current_desktop(vd_manager, hwnd):
+            return True
+        guid = _get_desktop_guid(vd_manager, hwnd)
+        if guid:
+            found[0] = guid
+            return False  # stop enumeration
+        return True
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+    except:
+        pass
+    return found[0]
+
+
+# ─── Signals ─────────────────────────────────────────────────────────────────
+
+class DesktopSignals(QObject):
+    desktop_changed = pyqtSignal(str)  # emits desktop GUID
+
+
+# ─── Color Palette ────────────────────────────────────────────────────────────
+
+COLOR_PALETTE = [
+    {"accent": "#00D4FF", "bg_rgb": (0, 20, 35)},     # Cyan
+    {"accent": "#FF6B35", "bg_rgb": (35, 15, 5)},      # Orange
+    {"accent": "#00FF88", "bg_rgb": (0, 30, 15)},      # Green
+    {"accent": "#B44AFF", "bg_rgb": (25, 10, 40)},     # Purple
+    {"accent": "#FF4A8D", "bg_rgb": (35, 10, 20)},     # Pink
+    {"accent": "#FFD700", "bg_rgb": (35, 30, 0)},      # Gold
+]
+
+def get_color(index):
+    """Get color config for desktop index. Generates for index >= len(palette)."""
+    if index < len(COLOR_PALETTE):
+        c = COLOR_PALETTE[index]
+    else:
+        hue = (index * 137) % 360
+        r, g, b = hls_to_rgb(hue / 360, 0.55, 0.9)
+        accent = f"#{int(r*255):02X}{int(g*255):02X}{int(b*255):02X}"
+        c = {"accent": accent, "bg_rgb": (int(r * 35), int(g * 35), int(b * 35))}
+    r, g, b = c["bg_rgb"]
+    return {
+        "accent": c["accent"],
+        "bg": f"rgba({r}, {g}, {b}, 0.92)",
+        "label": f"ESCRITORIO {index + 1}",
+    }
+
+
+# ─── Main Overlay Widget ──────────────────────────────────────────────────────
+
+class DesktopTracker(QWidget):
+
+    def __init__(self):
+        super().__init__()
+        
+        # State
+        self.desktop_guids = []       # ordered list of discovered GUIDs
+        self.times = {}               # guid -> seconds
+        self.current_guid = None      # active desktop GUID
+        self.desktop_rows = []        # list of widget dicts per desktop
+        self._dragging = False
+        self._drag_offset = QPoint()
+        self._accent = "#00D4FF"
+        self._bg = "rgba(0, 20, 35, 0.92)"
+        
+        # Init COM manager
+        self.vd_manager = get_virtual_desktop_manager()
+        
+        # Detect initial desktop
+        self._detect_initial_desktop()
+        
+        self._build_ui()
+        self._setup_timers()
+        self._setup_tray()
+        
+    def _get_own_hwnd(self):
+        """Return the native window handle of this overlay."""
+        try:
+            return int(self.winId())
+        except:
+            return 0
+
+    def _detect_initial_desktop(self):
+        if self.vd_manager:
+            guid = get_current_desktop_guid(self.vd_manager, exclude_hwnd=0)
+            if guid:
+                self.desktop_guids.append(guid)
+                self.times[guid] = 0.0
+                self.current_guid = guid
+
+    def _build_ui(self):
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint |
+            Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(280)
+        
+        # Position: top-right corner
+        screen = QApplication.primaryScreen().geometry()
+        self.move(screen.width() - 300, 20)
+        
+        # Load font
+        QFontDatabase.addApplicationFont(":/fonts/JetBrainsMono.ttf")
+        
+        # Layout
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setContentsMargins(16, 14, 16, 14)
+        self.main_layout.setSpacing(8)
+        
+        # Header
+        header = QHBoxLayout()
+        self.dot = QLabel("●")
+        self.dot.setFont(QFont("Consolas", 10))
+        
+        self.desktop_label = QLabel("ESCRITORIO 1")
+        self.desktop_label.setFont(QFont("Consolas", 9))
+        header.addWidget(self.dot)
+        header.addWidget(self.desktop_label)
+        header.addStretch()
+        
+        hint = QLabel("arrástrame")
+        hint.setFont(QFont("Consolas", 7))
+        hint.setStyleSheet("color: rgba(255,255,255,0.25);")
+        header.addWidget(hint)
+        self.main_layout.addLayout(header)
+        
+        # Separator
+        sep = QLabel("─" * 30)
+        sep.setFont(QFont("Consolas", 7))
+        sep.setStyleSheet("color: rgba(255,255,255,0.15);")
+        self.main_layout.addWidget(sep)
+        
+        # Dynamic desktop rows
+        self.rows_layout = QVBoxLayout()
+        self.rows_layout.setSpacing(4)
+        self.main_layout.addLayout(self.rows_layout)
+        
+        # Create rows for already-detected desktops
+        for i in range(len(self.desktop_guids)):
+            self._add_desktop_row(i)
+        
+        # Bottom: reset hint
+        self.reset_lbl = QLabel("clic derecho → reiniciar")
+        self.reset_lbl.setFont(QFont("Consolas", 7))
+        self.reset_lbl.setStyleSheet("color: rgba(255,255,255,0.2);")
+        self.reset_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.main_layout.addWidget(self.reset_lbl)
+        
+        self._apply_theme()
+        self._resize_overlay()
+
+    def _add_desktop_row(self, index):
+        """Create and add a new desktop row to the UI."""
+        row_layout = QHBoxLayout()
+        lbl = QLabel(f"DESK {index + 1}")
+        lbl.setFont(QFont("Consolas", 8))
+        lbl.setStyleSheet("color: rgba(255,255,255,0.5);")
+        time_label = QLabel("00:00:00")
+        time_label.setFont(QFont("Consolas", 18))
+        indicator = QLabel("▶")
+        indicator.setFont(QFont("Consolas", 10))
+        row_layout.addWidget(lbl)
+        row_layout.addStretch()
+        row_layout.addWidget(indicator)
+        row_layout.addWidget(time_label)
+        self.rows_layout.addLayout(row_layout)
+        self.desktop_rows.append({
+            "layout": row_layout,
+            "label": lbl,
+            "time": time_label,
+            "indicator": indicator,
+        })
+
+    def _resize_overlay(self):
+        """Adjust overlay height based on number of desktop rows."""
+        base_height = 100
+        row_height = 35
+        total = base_height + max(1, len(self.desktop_rows)) * row_height
+        self.setFixedHeight(total)
+
+    def _apply_theme(self):
+        if self.current_guid is None or self.current_guid not in self.desktop_guids:
+            return
+        active_idx = self.desktop_guids.index(self.current_guid)
+        c = get_color(active_idx)
+        accent = c["accent"]
+        
+        # Window background via stylesheet on container
+        self.setStyleSheet(f"""
+            QWidget {{
+                background: transparent;
+                color: white;
+            }}
+        """)
+        
+        self.dot.setStyleSheet(f"color: {accent};")
+        self.desktop_label.setStyleSheet(f"color: {accent}; letter-spacing: 2px;")
+        self.desktop_label.setText(c["label"])
+        
+        # Active desktop shows bright, inactive dim
+        for i, row in enumerate(self.desktop_rows):
+            row_color = get_color(i)
+            if i == active_idx:
+                row["time"].setStyleSheet(f"color: {row_color['accent']};")
+                row["indicator"].setStyleSheet(f"color: {row_color['accent']};")
+                row["indicator"].setText("▶")
+            else:
+                row["time"].setStyleSheet("color: rgba(255,255,255,0.3);")
+                row["indicator"].setStyleSheet("color: rgba(255,255,255,0.15);")
+                row["indicator"].setText("⏸")
+        
+        self._accent = accent
+        self._bg = c["bg"]
+        self.update()  # trigger repaint
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        
+        # Glow effect
+        for i in range(3, 0, -1):
+            glow_color = QColor(self._accent)
+            glow_color.setAlpha(15 * i)
+            from PyQt6.QtGui import QPen
+            pen = QPen(glow_color, i * 2)
+            painter.setPen(pen)
+            path = QPainterPath()
+            path.addRoundedRect(i, i, self.width() - i*2, self.height() - i*2, 12, 12)
+            painter.drawPath(path)
+        
+        # Background
+        bg = QColor(self._bg.replace("rgba(", "").replace(")", ""))
+        parts = self._bg.replace("rgba(", "").replace(")", "").split(",")
+        bg = QColor(int(parts[0]), int(parts[1]), int(parts[2]), int(float(parts[3]) * 255))
+        painter.setBrush(bg)
+        
+        # Border
+        accent = QColor(self._accent)
+        accent.setAlpha(180)
+        from PyQt6.QtGui import QPen
+        painter.setPen(QPen(accent, 1))
+        
+        path = QPainterPath()
+        path.addRoundedRect(1, 1, self.width()-2, self.height()-2, 12, 12)
+        painter.drawPath(path)
+
+    def _setup_timers(self):
+        # Tick every second
+        self.tick_timer = QTimer()
+        self.tick_timer.timeout.connect(self._tick)
+        self.tick_timer.start(1000)
+        
+        # Poll desktop change every 500ms
+        self.poll_timer = QTimer()
+        self.poll_timer.timeout.connect(self._poll_desktop)
+        self.poll_timer.start(500)
+
+    def _tick(self):
+        if self.current_guid is not None:
+            self.times[self.current_guid] = self.times.get(self.current_guid, 0.0) + 1
+        self._update_display()
+
+    def _poll_desktop(self):
+        if not self.vd_manager:
+            return
+        guid = get_current_desktop_guid(self.vd_manager, exclude_hwnd=self._get_own_hwnd())
+        if guid is None:
+            return
+        
+        if guid not in self.desktop_guids:
+            # New desktop detected
+            self.desktop_guids.append(guid)
+            self.times[guid] = 0.0
+            self._add_desktop_row(len(self.desktop_guids) - 1)
+            self._resize_overlay()
+        
+        if guid != self.current_guid:
+            self.current_guid = guid
+            self._apply_theme()
+
+    def _update_display(self):
+        for i, guid in enumerate(self.desktop_guids):
+            if i < len(self.desktop_rows):
+                self.desktop_rows[i]["time"].setText(self._fmt(self.times.get(guid, 0.0)))
+
+    def _fmt(self, seconds):
+        s = int(seconds)
+        h = s // 3600
+        m = (s % 3600) // 60
+        sec = s % 60
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+
+    def _setup_tray(self):
+        # Create a simple icon
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(QColor("#00D4FF"))
+        icon = QIcon(pixmap)
+        
+        self.tray = QSystemTrayIcon(icon, self)
+        menu = QMenu()
+        
+        show_action = QAction("Mostrar/Ocultar", self)
+        show_action.triggered.connect(self._toggle_visibility)
+        menu.addAction(show_action)
+        
+        reset_action = QAction("Reiniciar contadores", self)
+        reset_action.triggered.connect(self._reset)
+        menu.addAction(reset_action)
+        
+        menu.addSeparator()
+        
+        quit_action = QAction("Salir", self)
+        quit_action.triggered.connect(QApplication.quit)
+        menu.addAction(quit_action)
+        
+        self.tray.setContextMenu(menu)
+        self.tray.setToolTip("Desktop Time Tracker")
+        self.tray.show()
+
+    def _toggle_visibility(self):
+        if self.isVisible():
+            self.hide()
+        else:
+            self.show()
+
+    def _reset(self):
+        for guid in self.times:
+            self.times[guid] = 0.0
+        self._update_display()
+
+    # Drag to move
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._drag_offset = event.pos()
+        elif event.button() == Qt.MouseButton.RightButton:
+            menu = QMenu(self)
+            r = menu.addAction("Reiniciar contadores")
+            r.triggered.connect(self._reset)
+            menu.addSeparator()
+            q = menu.addAction("Salir")
+            q.triggered.connect(QApplication.quit)
+            menu.exec(event.globalPosition().toPoint())
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+
+
+# ─── Entry Point ──────────────────────────────────────────────────────────────
+
+def main():
+    comtypes.CoInitialize()
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    
+    window = DesktopTracker()
+    window.show()
+    
+    sys.exit(app.exec())
+
+if __name__ == "__main__":
+    main()

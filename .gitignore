@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+dist/
+*.spec
+
+# Poetry
+poetry.lock
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Old structure (delete manually)
+desktop_tracker.zip
+
+# IDE
+.vscode/
+.idea/

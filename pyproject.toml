@@ -1,0 +1,23 @@
+[tool.poetry]
+name = "desktop-tracker"
+version = "1.0.0"
+description = "Contador de tiempo en tiempo real para escritorios virtuales de Windows 11"
+authors = ["Esteban"]
+readme = "README.md"
+packages = [{include = "desktop_tracker", from = "src"}]
+
+[tool.poetry.scripts]
+desktop-tracker = "desktop_tracker.desktop_tracker:main"
+
+[tool.poetry.dependencies]
+python = ">=3.11,<3.13"
+PyQt6 = ">=6.4.0"
+pywin32 = ">=305"
+comtypes = ">=1.2.0"
+
+[tool.poetry.group.dev.dependencies]
+pyinstaller = ">=6.0"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
