@@ -127,6 +127,34 @@ COLOR_PALETTE = [
 
 COLOR_NAMES = ["Cyan", "Orange", "Green", "Purple", "Pink", "Gold"]
 
+MENU_STYLE = """
+    QMenu {
+        background-color: rgba(15, 15, 15, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+        padding: 6px;
+        color: white;
+        font-family: Consolas;
+        font-size: 9pt;
+    }
+    QMenu::item {
+        padding: 6px 20px 6px 10px;
+        border-radius: 4px;
+        margin: 2px 4px;
+    }
+    QMenu::item:selected {
+        background-color: rgba(255, 255, 255, 0.10);
+    }
+    QMenu::separator {
+        height: 1px;
+        background: rgba(255, 255, 255, 0.10);
+        margin: 4px 8px;
+    }
+    QMenu::icon {
+        padding-left: 6px;
+    }
+"""
+
 def get_color(index):
     """Get color config for desktop index. Generates for index >= len(palette)."""
     if index < len(COLOR_PALETTE):
@@ -402,6 +430,7 @@ class DesktopTracker(QWidget):
         
         self.tray = QSystemTrayIcon(icon, self)
         menu = QMenu()
+        menu.setStyleSheet(MENU_STYLE)
         
         show_action = QAction("Mostrar/Ocultar", self)
         show_action.triggered.connect(self._toggle_visibility)
@@ -445,6 +474,7 @@ class DesktopTracker(QWidget):
             self._drag_offset = event.pos()
         elif event.button() == Qt.MouseButton.RightButton:
             menu = QMenu(self)
+            menu.setStyleSheet(MENU_STYLE)
             r = menu.addAction("Reiniciar contadores")
             r.triggered.connect(self._reset)
             menu.addSeparator()
