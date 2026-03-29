@@ -10,9 +10,10 @@ import time
 import threading
 from colorsys import hls_to_rgb
 from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, 
-                              QHBoxLayout, QSystemTrayIcon, QMenu)
+                              QHBoxLayout, QSystemTrayIcon, QMenu, QInputDialog)
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QPoint
 from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath, QFontDatabase, QIcon, QPixmap, QAction
+import winreg
 import win32gui
 import win32con
 import win32api
@@ -54,6 +55,10 @@ def get_virtual_desktop_manager():
         print(f"[DesktopTracker] COM init failed: {e}")
         return None
 
+def _normalize_guid(guid_str):
+    """Normalize a GUID string to uppercase for consistent comparison."""
+    return guid_str.upper() if guid_str else guid_str
+
 def _is_on_current_desktop(vd_manager, hwnd):
     """Check if a window is on the current virtual desktop (fail-safe)."""
     try:
@@ -66,12 +71,42 @@ def _get_desktop_guid(vd_manager, hwnd):
     """Get the desktop GUID for a window. Returns None on failure."""
     try:
         desktop_id = vd_manager.GetWindowDesktopId(hwnd)
-        guid_str = str(desktop_id)
+        guid_str = _normalize_guid(str(desktop_id))
         if guid_str != "{00000000-0000-0000-0000-000000000000}":
             return guid_str
     except:
         pass
     return None
+
+def get_all_desktop_guids():
+    """Read all virtual desktop GUIDs from the Windows registry.
+    
+    Returns a list of GUID strings in the order stored by Windows.
+    """
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops"
+        )
+        data, _ = winreg.QueryValueEx(key, "VirtualDesktopIDs")
+        winreg.CloseKey(key)
+        guids = []
+        for i in range(0, len(data), 16):
+            chunk = data[i:i+16]
+            if len(chunk) < 16:
+                break
+            parts = [
+                chunk[3::-1].hex(),
+                chunk[5:3:-1].hex(),
+                chunk[7:5:-1].hex(),
+                chunk[8:10].hex(),
+                chunk[10:16].hex(),
+            ]
+            guid_str = "{" + "-".join(parts).upper() + "}"
+            guids.append(guid_str)
+        return guids
+    except Exception:
+        return []
 
 def get_current_desktop_guid(vd_manager, exclude_hwnd=0):
     """Returns the GUID string of the current virtual desktop.
@@ -172,6 +207,14 @@ def get_color(index):
     }
 
 
+class ClickableLabel(QLabel):
+    """QLabel that emits a signal on double-click."""
+    double_clicked = pyqtSignal()
+    def mouseDoubleClickEvent(self, event):
+        self.double_clicked.emit()
+        super().mouseDoubleClickEvent(event)
+
+
 # ─── Main Overlay Widget ──────────────────────────────────────────────────────
 
 class DesktopTracker(QWidget):
@@ -189,6 +232,8 @@ class DesktopTracker(QWidget):
         self._accent = "#00D4FF"
         self._bg = "rgba(0, 20, 35, 0.92)"
         self.color_overrides = {}     # guid -> palette index
+        self.removed_guids = set()    # GUIDs of deleted desktops
+        self.desktop_names = {}       # guid -> custom name (max 20 chars)
         
         # Init COM manager
         self.vd_manager = get_virtual_desktop_manager()
@@ -208,11 +253,21 @@ class DesktopTracker(QWidget):
             return 0
 
     def _detect_initial_desktop(self):
+        # Populate all desktops from registry
+        registry_guids = get_all_desktop_guids()
+        if registry_guids:
+            for guid in registry_guids:
+                if guid not in self.desktop_guids:
+                    self.desktop_guids.append(guid)
+                    self.times[guid] = 0.0
+        
+        # Detect which one is current
         if self.vd_manager:
             guid = get_current_desktop_guid(self.vd_manager, exclude_hwnd=0)
             if guid:
-                self.desktop_guids.append(guid)
-                self.times[guid] = 0.0
+                if guid not in self.desktop_guids:
+                    self.desktop_guids.append(guid)
+                    self.times[guid] = 0.0
                 self.current_guid = guid
 
     def _build_ui(self):
@@ -281,9 +336,11 @@ class DesktopTracker(QWidget):
     def _add_desktop_row(self, index):
         """Create and add a new desktop row to the UI."""
         row_layout = QHBoxLayout()
-        lbl = QLabel(f"DESK {index + 1}")
+        lbl = ClickableLabel(f"DESK {index + 1}")
         lbl.setFont(QFont("Consolas", 8))
         lbl.setStyleSheet("color: rgba(255,255,255,0.5);")
+        lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        lbl.double_clicked.connect(lambda idx=index: self._rename_desktop(idx))
         time_label = QLabel("00:00:00")
         time_label.setFont(QFont("Consolas", 18))
         indicator = QLabel("▶")
@@ -325,18 +382,37 @@ class DesktopTracker(QWidget):
         
         self.dot.setStyleSheet(f"color: {accent};")
         self.desktop_label.setStyleSheet(f"color: {accent}; letter-spacing: 2px;")
-        self.desktop_label.setText(c["label"])
+        active_name = self.desktop_names.get(self.current_guid)
+        if active_name:
+            self.desktop_label.setText(f"ESCRITORIO {active_idx + 1} ({active_name})")
+        else:
+            self.desktop_label.setText(c["label"])
         
-        # Active desktop shows bright, inactive dim
+        # Active desktop shows bright, inactive dim, removed greyed out
         for i, row in enumerate(self.desktop_rows):
             guid_i = self.desktop_guids[i] if i < len(self.desktop_guids) else None
             ov = self.color_overrides.get(guid_i) if guid_i else None
             row_color = get_color(ov if ov is not None else i)
-            if i == active_idx:
+            
+            custom_name = self.desktop_names.get(guid_i) if guid_i else None
+            row_display = custom_name if custom_name else f"DESK {i + 1}"
+            
+            if guid_i and guid_i in self.removed_guids:
+                row["label"].setText(f"{row_display} (cerrado)")
+                row["label"].setStyleSheet("color: rgba(255,255,255,0.15);")
+                row["time"].setStyleSheet("color: rgba(255,255,255,0.15);")
+                row["indicator"].setStyleSheet("color: rgba(255,255,255,0.10);")
+                row["indicator"].setText("✕")
+            elif i == active_idx:
+                row["label"].setText(row_display)
+                row["label"].setStyleSheet("color: rgba(255,255,255,0.5);")
                 row["time"].setStyleSheet(f"color: {row_color['accent']};")
                 row["indicator"].setStyleSheet(f"color: {row_color['accent']};")
                 row["indicator"].setText("▶")
             else:
+                row["label"].setText(row_display)
+                row["label"].setStyleSheet("color: rgba(255,255,255,0.5);")
+
                 row["time"].setStyleSheet("color: rgba(255,255,255,0.3);")
                 row["indicator"].setStyleSheet("color: rgba(255,255,255,0.15);")
                 row["indicator"].setText("⏸")
@@ -400,14 +476,42 @@ class DesktopTracker(QWidget):
             return
         
         if guid not in self.desktop_guids:
-            # New desktop detected
+            # New desktop detected via COM
             self.desktop_guids.append(guid)
             self.times[guid] = 0.0
             self._add_desktop_row(len(self.desktop_guids) - 1)
             self._resize_overlay()
         
+        # Restore if it was previously marked as removed
+        if guid in self.removed_guids:
+            self.removed_guids.discard(guid)
+        
+        # Sync with registry to detect new/removed desktops
+        registry_guids = get_all_desktop_guids()
+        if registry_guids:
+            registry_set = set(registry_guids)
+            
+            # Add newly created desktops
+            for rg in registry_guids:
+                if rg not in self.desktop_guids:
+                    self.desktop_guids.append(rg)
+                    self.times[rg] = 0.0
+                    self._add_desktop_row(len(self.desktop_guids) - 1)
+                    self._resize_overlay()
+                # Un-remove if desktop reappears
+                if rg in self.removed_guids:
+                    self.removed_guids.discard(rg)
+            
+            # Mark removed desktops
+            for known_guid in self.desktop_guids:
+                if known_guid not in registry_set and known_guid not in self.removed_guids:
+                    self.removed_guids.add(known_guid)
+        
         if guid != self.current_guid:
             self.current_guid = guid
+            self._apply_theme()
+        else:
+            # Still refresh theme to update removed/restored row styles
             self._apply_theme()
 
     def _update_display(self):
@@ -460,6 +564,25 @@ class DesktopTracker(QWidget):
         for guid in self.times:
             self.times[guid] = 0.0
         self._update_display()
+
+    def _rename_desktop(self, index):
+        """Open input dialog to rename a desktop."""
+        if index >= len(self.desktop_guids):
+            return
+        guid = self.desktop_guids[index]
+        current_name = self.desktop_names.get(guid, "")
+        text, ok = QInputDialog.getText(
+            self, "Renombrar escritorio",
+            f"Nombre para DESK {index + 1} (máx 20 caracteres):",
+            text=current_name
+        )
+        if ok:
+            text = text.strip()[:20]
+            if text:
+                self.desktop_names[guid] = text
+            else:
+                self.desktop_names.pop(guid, None)
+            self._apply_theme()
 
     def _set_color_override(self, palette_index):
         """Assign a palette color to the currently active desktop."""
