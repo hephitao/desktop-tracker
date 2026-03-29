@@ -59,6 +59,24 @@ scripts\build.bat
 
 El ejecutable se genera en `dist\DesktopTracker.exe`. Para detenerlo, usa el menú del overlay, la bandeja del sistema, o el Administrador de tareas.
 
+## Registro de sesiones
+
+Cada vez que cierras la app o reinicias los contadores, se guarda automáticamente un registro de la sesión en:
+
+```
+%APPDATA%\DesktopTracker\sessions\
+```
+
+Se crea un archivo `.txt` por día (ej. `2026-03-29.txt`) con el formato:
+
+```
+=== Sesión 1 (14:30 - 15:45) ===
+Desktop 1 (Mi Trabajo): 00:45:12
+Desktop 2: 00:29:48
+Total: 01:15:00
+---
+```
+
 ## Arranque automático con Windows
 
 1. Presiona `Win + R` → escribe `shell:startup`

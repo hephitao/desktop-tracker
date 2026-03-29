@@ -4,10 +4,12 @@ Tracks time spent on each Windows 11 virtual desktop
 """
 
 import sys
+import os
 import ctypes
 import ctypes.wintypes
 import time
 import threading
+from datetime import datetime
 from colorsys import hls_to_rgb
 from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, 
                               QHBoxLayout, QSystemTrayIcon, QMenu, QInputDialog)
@@ -234,6 +236,9 @@ class DesktopTracker(QWidget):
         self.color_overrides = {}     # guid -> palette index
         self.removed_guids = set()    # GUIDs of deleted desktops
         self.desktop_names = {}       # guid -> custom name (max 20 chars)
+        self.session_start = datetime.now()
+        self.session_count = 0
+        self._session_saved = False   # guard against double-save on quit
         
         # Init COM manager
         self.vd_manager = get_virtual_desktop_manager()
@@ -244,6 +249,7 @@ class DesktopTracker(QWidget):
         self._build_ui()
         self._setup_timers()
         self._setup_tray()
+        self._init_session_count()
         
     def _get_own_hwnd(self):
         """Return the native window handle of this overlay."""
@@ -561,6 +567,7 @@ class DesktopTracker(QWidget):
             self.show()
 
     def _reset(self):
+        self._save_session()
         for guid in self.times:
             self.times[guid] = 0.0
         self._update_display()
@@ -583,6 +590,60 @@ class DesktopTracker(QWidget):
             else:
                 self.desktop_names.pop(guid, None)
             self._apply_theme()
+
+    def _get_sessions_dir(self):
+        """Return the sessions directory inside %APPDATA%/DesktopTracker, creating it if needed."""
+        appdata = os.getenv("APPDATA", os.path.expanduser("~"))
+        sessions_dir = os.path.join(appdata, "DesktopTracker", "sessions")
+        os.makedirs(sessions_dir, exist_ok=True)
+        return sessions_dir
+
+    def _init_session_count(self):
+        """Read today's log file to determine the current session number."""
+        today_file = os.path.join(self._get_sessions_dir(), datetime.now().strftime("%Y-%m-%d") + ".txt")
+        count = 0
+        if os.path.isfile(today_file):
+            try:
+                with open(today_file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("=== Sesión "):
+                            count += 1
+            except Exception:
+                pass
+        self.session_count = count
+
+    def _save_session(self):
+        """Append current session data to today's log file."""
+        if self._session_saved:
+            return
+        total_seconds = sum(self.times.get(g, 0.0) for g in self.desktop_guids)
+        if total_seconds == 0:
+            return
+        self._session_saved = True
+        self.session_count += 1
+        now = datetime.now()
+        start_str = self.session_start.strftime("%H:%M")
+        end_str = now.strftime("%H:%M")
+        today_file = os.path.join(self._get_sessions_dir(), now.strftime("%Y-%m-%d") + ".txt")
+        lines = []
+        lines.append(f"=== Sesión {self.session_count} ({start_str} - {end_str}) ===")
+        for i, guid in enumerate(self.desktop_guids):
+            secs = self.times.get(guid, 0.0)
+            name = f"Desktop {i + 1}"
+            custom = self.desktop_names.get(guid)
+            if custom:
+                name += f" ({custom})"
+            lines.append(f"{name}: {self._fmt(secs)}")
+        lines.append(f"Total: {self._fmt(total_seconds)}")
+        lines.append("---")
+        lines.append("")
+        try:
+            with open(today_file, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception as e:
+            print(f"[DesktopTracker] Error saving session: {e}")
+        self.session_start = datetime.now()
+        self._session_saved = False
 
     def _set_color_override(self, palette_index):
         """Assign a palette color to the currently active desktop."""
@@ -632,6 +693,8 @@ def main():
     
     window = DesktopTracker()
     window.show()
+    
+    app.aboutToQuit.connect(window._save_session)
     
     sys.exit(app.exec())
 
