@@ -125,6 +125,8 @@ COLOR_PALETTE = [
     {"accent": "#FFD700", "bg_rgb": (35, 30, 0)},      # Gold
 ]
 
+COLOR_NAMES = ["Cyan", "Orange", "Green", "Purple", "Pink", "Gold"]
+
 def get_color(index):
     """Get color config for desktop index. Generates for index >= len(palette)."""
     if index < len(COLOR_PALETTE):
@@ -158,6 +160,7 @@ class DesktopTracker(QWidget):
         self._drag_offset = QPoint()
         self._accent = "#00D4FF"
         self._bg = "rgba(0, 20, 35, 0.92)"
+        self.color_overrides = {}     # guid -> palette index
         
         # Init COM manager
         self.vd_manager = get_virtual_desktop_manager()
@@ -280,7 +283,8 @@ class DesktopTracker(QWidget):
         if self.current_guid is None or self.current_guid not in self.desktop_guids:
             return
         active_idx = self.desktop_guids.index(self.current_guid)
-        c = get_color(active_idx)
+        override = self.color_overrides.get(self.current_guid)
+        c = get_color(override if override is not None else active_idx)
         accent = c["accent"]
         
         # Window background via stylesheet on container
@@ -297,7 +301,9 @@ class DesktopTracker(QWidget):
         
         # Active desktop shows bright, inactive dim
         for i, row in enumerate(self.desktop_rows):
-            row_color = get_color(i)
+            guid_i = self.desktop_guids[i] if i < len(self.desktop_guids) else None
+            ov = self.color_overrides.get(guid_i) if guid_i else None
+            row_color = get_color(ov if ov is not None else i)
             if i == active_idx:
                 row["time"].setStyleSheet(f"color: {row_color['accent']};")
                 row["indicator"].setStyleSheet(f"color: {row_color['accent']};")
@@ -426,6 +432,12 @@ class DesktopTracker(QWidget):
             self.times[guid] = 0.0
         self._update_display()
 
+    def _set_color_override(self, palette_index):
+        """Assign a palette color to the currently active desktop."""
+        if self.current_guid is not None:
+            self.color_overrides[self.current_guid] = palette_index
+            self._apply_theme()
+
     # Drag to move
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -435,6 +447,16 @@ class DesktopTracker(QWidget):
             menu = QMenu(self)
             r = menu.addAction("Reiniciar contadores")
             r.triggered.connect(self._reset)
+            menu.addSeparator()
+            
+            color_menu = menu.addMenu("Cambiar color")
+            for idx, palette in enumerate(COLOR_PALETTE):
+                px = QPixmap(12, 12)
+                px.fill(QColor(palette["accent"]))
+                name = COLOR_NAMES[idx] if idx < len(COLOR_NAMES) else f"Color {idx+1}"
+                action = color_menu.addAction(QIcon(px), name)
+                action.triggered.connect(lambda checked, i=idx: self._set_color_override(i))
+            
             menu.addSeparator()
             q = menu.addAction("Salir")
             q.triggered.connect(QApplication.quit)
