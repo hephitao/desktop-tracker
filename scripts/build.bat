@@ -10,7 +10,7 @@ echo.
 cd /d "%~dp0.."
 
 :: Run PyInstaller via Poetry
-poetry run pyinstaller --onefile --windowed --name DesktopTracker src\desktop_tracker\desktop_tracker.py
+poetry run pyinstaller --onefile --windowed --name DesktopTracker --add-data "src\desktop_tracker\assets;assets" src\desktop_tracker\desktop_tracker.py
 
 if %errorlevel% neq 0 (
     echo.

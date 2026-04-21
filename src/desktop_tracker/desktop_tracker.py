@@ -14,7 +14,9 @@ from colorsys import hls_to_rgb
 from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout, 
                               QHBoxLayout, QSystemTrayIcon, QMenu, QInputDialog)
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QPoint
-from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath, QFontDatabase, QIcon, QPixmap, QAction
+from PyQt6.QtGui import (QFont, QColor, QPainter, QPainterPath, QFontDatabase, QIcon, 
+                         QPixmap, QAction, QCursor, QPen, QBrush, QLinearGradient)
+from PyQt6.QtSvg import QSvgRenderer
 import winreg
 import win32gui
 import win32con
@@ -239,6 +241,7 @@ class DesktopTracker(QWidget):
         self.session_start = datetime.now()
         self.session_count = 0
         self._session_saved = False   # guard against double-save on quit
+        self._paused = False          # global pause state
         
         # Init COM manager
         self.vd_manager = get_virtual_desktop_manager()
@@ -308,10 +311,20 @@ class DesktopTracker(QWidget):
         header.addWidget(self.desktop_label)
         header.addStretch()
         
-        hint = QLabel("arrástrame")
-        hint.setFont(QFont("Consolas", 7))
-        hint.setStyleSheet("color: rgba(255,255,255,0.25);")
-        header.addWidget(hint)
+        # Pause toggle button
+        self.pause_btn = QLabel("⏸")
+        self.pause_btn.setFont(QFont("Consolas", 10))
+        self.pause_btn.setStyleSheet("color: rgba(255,255,255,0.30);")
+        self.pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pause_btn.mousePressEvent = lambda e: self._toggle_pause()
+        self.pause_btn.setToolTip("Pausar/Reanudar")
+        header.addWidget(self.pause_btn)
+        
+        # Drag icon (SVG)
+        self.drag_icon = QLabel()
+        self.drag_icon.setToolTip("Arrastrar para mover")
+        self._load_drag_icon()
+        header.addWidget(self.drag_icon)
         self.main_layout.addLayout(header)
         
         # Separator
@@ -338,6 +351,39 @@ class DesktopTracker(QWidget):
         
         self._apply_theme()
         self._resize_overlay()
+
+    def _get_asset_path(self, filename):
+        """Resolve asset path, compatible with PyInstaller bundles."""
+        if getattr(sys, 'frozen', False):
+            base = os.path.join(sys._MEIPASS, 'assets')
+        else:
+            base = os.path.join(os.path.dirname(__file__), 'assets')
+        return os.path.join(base, filename)
+
+    def _load_drag_icon(self):
+        """Load the move SVG icon into the drag_icon label."""
+        svg_path = self._get_asset_path('move-icon.svg')
+        renderer = QSvgRenderer(svg_path)
+        pixmap = QPixmap(14, 14)
+        pixmap.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        self.drag_icon.setPixmap(pixmap)
+
+    def _toggle_pause(self):
+        """Toggle global pause state."""
+        self._paused = not self._paused
+        if self._paused:
+            self.pause_btn.setText("▶")
+            self.pause_btn.setStyleSheet("color: rgba(255,200,50,0.60);")
+            self.pause_btn.setToolTip("Reanudar")
+        else:
+            self.pause_btn.setText("⏸")
+            self.pause_btn.setStyleSheet("color: rgba(255,255,255,0.30);")
+            self.pause_btn.setToolTip("Pausar")
+        self._apply_theme()
+        self._update_tray_tooltip()
 
     def _add_desktop_row(self, index):
         """Create and add a new desktop row to the UI."""
@@ -386,13 +432,19 @@ class DesktopTracker(QWidget):
             }}
         """)
         
-        self.dot.setStyleSheet(f"color: {accent};")
+        if self._paused:
+            self.dot.setStyleSheet("color: rgba(255,200,50,0.60);")
+            self.dot.setText("⏸")
+        else:
+            self.dot.setStyleSheet(f"color: {accent};")
+            self.dot.setText("●")
         self.desktop_label.setStyleSheet(f"color: {accent}; letter-spacing: 2px;")
         active_name = self.desktop_names.get(self.current_guid)
+        pause_tag = " — PAUSADO" if self._paused else ""
         if active_name:
-            self.desktop_label.setText(f"ESCRITORIO {active_idx + 1} ({active_name})")
+            self.desktop_label.setText(f"ESCRITORIO {active_idx + 1} ({active_name}){pause_tag}")
         else:
-            self.desktop_label.setText(c["label"])
+            self.desktop_label.setText(f"{c['label']}{pause_tag}")
         
         # Active desktop shows bright, inactive dim, removed greyed out
         for i, row in enumerate(self.desktop_rows):
@@ -435,7 +487,6 @@ class DesktopTracker(QWidget):
         for i in range(3, 0, -1):
             glow_color = QColor(self._accent)
             glow_color.setAlpha(15 * i)
-            from PyQt6.QtGui import QPen
             pen = QPen(glow_color, i * 2)
             painter.setPen(pen)
             path = QPainterPath()
@@ -451,7 +502,6 @@ class DesktopTracker(QWidget):
         # Border
         accent = QColor(self._accent)
         accent.setAlpha(180)
-        from PyQt6.QtGui import QPen
         painter.setPen(QPen(accent, 1))
         
         path = QPainterPath()
@@ -470,9 +520,10 @@ class DesktopTracker(QWidget):
         self.poll_timer.start(500)
 
     def _tick(self):
-        if self.current_guid is not None:
+        if self.current_guid is not None and not self._paused:
             self.times[self.current_guid] = self.times.get(self.current_guid, 0.0) + 1
         self._update_display()
+        self._update_tray_tooltip()
 
     def _poll_desktop(self):
         if not self.vd_manager:
@@ -532,11 +583,41 @@ class DesktopTracker(QWidget):
         sec = s % 60
         return f"{h:02d}:{m:02d}:{sec:02d}"
 
+    def _create_tray_icon(self):
+        """Generate an attractive programmatic tray icon (timer/clock design)."""
+        size = 64
+        pixmap = QPixmap(size, size)
+        pixmap.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        
+        # Circle background
+        gradient = QLinearGradient(0, 0, size, size)
+        gradient.setColorAt(0, QColor("#00B4D8"))
+        gradient.setColorAt(1, QColor("#0077B6"))
+        p.setBrush(QBrush(gradient))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(4, 4, size - 8, size - 8)
+        
+        # Clock hands
+        pen = QPen(QColor("white"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        cx, cy = size // 2, size // 2
+        # Hour hand (pointing ~10 o'clock)
+        p.drawLine(cx, cy, cx - 10, cy - 14)
+        # Minute hand (pointing ~2 o'clock)
+        p.drawLine(cx, cy, cx + 8, cy - 16)
+        
+        # Center dot
+        p.setBrush(QColor("white"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(cx - 3, cy - 3, 6, 6)
+        
+        p.end()
+        return QIcon(pixmap)
+
     def _setup_tray(self):
-        # Create a simple icon
-        pixmap = QPixmap(16, 16)
-        pixmap.fill(QColor("#00D4FF"))
-        icon = QIcon(pixmap)
+        icon = self._create_tray_icon()
         
         self.tray = QSystemTrayIcon(icon, self)
         menu = QMenu()
@@ -546,6 +627,10 @@ class DesktopTracker(QWidget):
         show_action.triggered.connect(self._toggle_visibility)
         menu.addAction(show_action)
         
+        self.tray_pause_action = QAction("Pausar", self)
+        self.tray_pause_action.triggered.connect(self._toggle_pause)
+        menu.addAction(self.tray_pause_action)
+        
         reset_action = QAction("Reiniciar contadores", self)
         reset_action.triggered.connect(self._reset)
         menu.addAction(reset_action)
@@ -553,18 +638,56 @@ class DesktopTracker(QWidget):
         menu.addSeparator()
         
         quit_action = QAction("Salir", self)
-        quit_action.triggered.connect(QApplication.quit)
+        quit_action.triggered.connect(self._quit_app)
         menu.addAction(quit_action)
         
         self.tray.setContextMenu(menu)
-        self.tray.setToolTip("Desktop Time Tracker")
+        self.tray.activated.connect(self._tray_activated)
+        self._update_tray_tooltip()
         self.tray.show()
+
+    def _tray_activated(self, reason):
+        """Handle tray icon activation (double-click to show/hide)."""
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._toggle_visibility()
+
+    def _update_tray_tooltip(self):
+        """Update tray tooltip with current desktop and time info."""
+        if self.current_guid and self.current_guid in self.desktop_guids:
+            idx = self.desktop_guids.index(self.current_guid)
+            name = self.desktop_names.get(self.current_guid, f"Escritorio {idx + 1}")
+            time_str = self._fmt(self.times.get(self.current_guid, 0.0))
+            paused = " (PAUSADO)" if self._paused else ""
+            self.tray.setToolTip(f"Desktop Tracker — {name} — {time_str}{paused}")
+        else:
+            self.tray.setToolTip("Desktop Time Tracker")
+        if hasattr(self, 'tray_pause_action'):
+            self.tray_pause_action.setText("Reanudar" if self._paused else "Pausar")
 
     def _toggle_visibility(self):
         if self.isVisible():
             self.hide()
         else:
             self.show()
+            self.raise_()
+            self.activateWindow()
+
+    def _quit_app(self):
+        """Actually quit the application."""
+        self._save_session()
+        self.tray.hide()
+        QApplication.quit()
+
+    def closeEvent(self, event):
+        """Minimize to tray instead of closing."""
+        event.ignore()
+        self.hide()
+        self.tray.showMessage(
+            "Desktop Tracker",
+            "La aplicación sigue ejecutándose en segundo plano.\nDoble clic en el ícono para restaurar.",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000
+        )
 
     def _reset(self):
         self._save_session()
@@ -659,6 +782,11 @@ class DesktopTracker(QWidget):
         elif event.button() == Qt.MouseButton.RightButton:
             menu = QMenu(self)
             menu.setStyleSheet(MENU_STYLE)
+            
+            pause_text = "Reanudar" if self._paused else "Pausar"
+            p = menu.addAction(pause_text)
+            p.triggered.connect(self._toggle_pause)
+            
             r = menu.addAction("Reiniciar contadores")
             r.triggered.connect(self._reset)
             menu.addSeparator()
@@ -673,7 +801,7 @@ class DesktopTracker(QWidget):
             
             menu.addSeparator()
             q = menu.addAction("Salir")
-            q.triggered.connect(QApplication.quit)
+            q.triggered.connect(self._quit_app)
             menu.exec(event.globalPosition().toPoint())
 
     def mouseMoveEvent(self, event):
